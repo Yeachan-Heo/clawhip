@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.6.19 - 2026-12-30
+
+### Highlights
+
+- docs: update README contact address to contact@layofflabs.com
+- fix(source): classify broken `.git` gitfile errors as gitdir-broken so declarative git monitors quarantine as designed instead of staying degraded
+
+### Upgrade notes
+
+- crate version is now `0.6.19`
+- no migration required; configuration unchanged
+
 ## 0.6.18 - 2026-10-22
 
 ### Highlights
