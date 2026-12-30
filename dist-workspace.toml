@@ -19,3 +19,6 @@ hosting = "github"
 install-updater = false
 # Allow manually edited CI files
 allow-dirty = ["ci"]
+
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
