@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.6.20 - 2026-12-30
+
+### Highlights
+
+- release: build the `aarch64-apple-darwin` artifact on the supported `macos-15` GitHub-hosted arm64 runner instead of the unsupported `macos-14` runner
+- docs: update README contact address to contact@layofflabs.com
+- fix(source): classify broken `.git` gitfile errors as gitdir-broken so declarative git monitors quarantine as designed instead of staying degraded
+
+### Upgrade notes
+
+- crate version is now `0.6.20`
+- `v0.6.19` was tagged but never published (its Release workflow was cancelled on the unsupported `macos-14` runner); its changes ship in `0.6.20`
+- no migration required; configuration unchanged
+
 ## 0.6.19 - 2026-12-30
 
 ### Highlights
