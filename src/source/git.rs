@@ -956,8 +956,9 @@ fn classify_git_monitor_failure(message: &str) -> GitMonitorFailureClass {
     let lowered = message.to_ascii_lowercase();
     if lowered.contains("no such file or directory") || lowered.contains("path not found") {
         GitMonitorFailureClass::Missing
-    } else if lowered.contains("not a git repository")
-        && (lowered.contains(".git/worktrees") || lowered.contains("gitdir"))
+    } else if lowered.contains("does not point to a valid repository")
+        || (lowered.contains("not a git repository")
+            && (lowered.contains(".git/worktrees") || lowered.contains("gitdir")))
     {
         GitMonitorFailureClass::GitdirBroken
     } else if lowered.contains("not a git repository") {
@@ -1003,6 +1004,12 @@ mod tests {
         assert_eq!(
             classify_git_monitor_failure(
                 "fatal: not a git repository: /tmp/repo/.git/worktrees/issue-129"
+            ),
+            GitMonitorFailureClass::GitdirBroken
+        );
+        assert_eq!(
+            classify_git_monitor_failure(
+                "fatal: gitfile does not point to a valid repository: /tmp/.tmpMROuyr/broken-worktree/.git"
             ),
             GitMonitorFailureClass::GitdirBroken
         );
