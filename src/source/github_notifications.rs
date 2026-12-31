@@ -47,7 +47,7 @@ const MAX_NOTIFICATION_DELIVERY_ATTEMPTS: u32 = 8;
 const MAX_DELIVERY_DESTINATIONS: usize = 64;
 const NOTIFICATION_RETRY_BASE_BACKOFF_MS: u64 = 1_000;
 const NOTIFICATION_RETRY_MAX_BACKOFF_MS: u64 = 60_000;
-const NOTIFICATION_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(5);
+const NOTIFICATION_QUEUE_RESERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DELIVERIES_PER_POLL: usize = 64;
 
 pub fn default_github_notifications_state_path(cron_state_path: &Path) -> PathBuf {
@@ -750,16 +750,15 @@ async fn attempt_pending_delivery(
     let acceptance = register_alert_acceptance(&pending.event_id);
     let mut accepted = false;
     let mut error = None;
-    match tokio::time::timeout(NOTIFICATION_ACCEPTANCE_TIMEOUT, tx.reserve()).await {
+    match tokio::time::timeout(NOTIFICATION_QUEUE_RESERVATION_TIMEOUT, tx.reserve()).await {
         Ok(Ok(permit)) => {
             permit.send(pending.event.clone());
-            match tokio::time::timeout(NOTIFICATION_ACCEPTANCE_TIMEOUT, acceptance).await {
-                Ok(Ok(true)) => accepted = true,
-                Ok(Ok(false)) => {
-                    error = Some("sink delivery failed or route unresolved".to_string())
-                }
-                Ok(Err(_)) => error = Some("delivery acceptance channel closed".to_string()),
-                Err(_) => error = Some("delivery acknowledgement timed out".to_string()),
+            // Once the event is handed to the dispatcher, keep the journal and
+            // acknowledgement bound to the in-flight send until it finishes.
+            match acceptance.await {
+                Ok(true) => accepted = true,
+                Ok(false) => error = Some("sink delivery failed or route unresolved".to_string()),
+                Err(_) => error = Some("delivery acceptance channel closed".to_string()),
             }
         }
         Ok(Err(_)) => error = Some("event queue closed".to_string()),
@@ -795,6 +794,24 @@ fn push_dead_letter(
         error,
         failed_at_ms: now_unix_ms(),
     });
+}
+
+fn record_delivered_destinations(
+    pending: &mut PendingNotificationDelivery,
+    states: &HashMap<String, AlertDeliveryState>,
+) {
+    for (destination, delivery_state) in states {
+        if *delivery_state == AlertDeliveryState::Delivered
+            && !pending.delivered_destinations.contains(destination)
+        {
+            pending.delivered_destinations.push(destination.clone());
+        }
+    }
+    pending.delivered_destinations.sort();
+    pending.delivered_destinations.dedup();
+    pending
+        .delivered_destinations
+        .truncate(MAX_DELIVERY_DESTINATIONS);
 }
 
 async fn drain_due_pending(
@@ -868,11 +885,15 @@ async fn drain_due_pending(
             continue;
         };
         if outcome.accepted {
-            let delivered = state.pending.remove(index);
+            let mut delivered = state.pending.remove(index);
             if state.pending.is_empty() && state.dead_letter.is_empty() {
                 state.recover_durable();
             }
             if let Err(error) = state.persist_durable() {
+                // The sink already acknowledged every destination. Keep that
+                // ownership result in memory so a retry after the persist
+                // failure does not resend completed deliveries.
+                record_delivered_destinations(&mut delivered, &outcome.states);
                 state
                     .pending
                     .insert(index.min(state.pending.len()), delivered);
@@ -884,19 +905,8 @@ async fn drain_due_pending(
                 );
             }
         } else {
-            let mut delivered_destinations = pending.delivered_destinations.clone();
-            for (destination, delivery_state) in &outcome.states {
-                if *delivery_state == AlertDeliveryState::Delivered
-                    && !delivered_destinations.contains(destination)
-                {
-                    delivered_destinations.push(destination.clone());
-                }
-            }
-            delivered_destinations.sort();
-            delivered_destinations.dedup();
-            delivered_destinations.truncate(MAX_DELIVERY_DESTINATIONS);
+            record_delivered_destinations(&mut state.pending[index], &outcome.states);
             let attempts = state.pending[index].attempts;
-            state.pending[index].delivered_destinations = delivered_destinations;
             let error_message = outcome
                 .error
                 .clone()
@@ -3311,6 +3321,49 @@ mod tests {
         }
     }
 
+    struct SlowCaptureSink {
+        received: Arc<Mutex<Vec<crate::sink::SinkMessage>>>,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::sink::Sink for SlowCaptureSink {
+        async fn send(
+            &self,
+            _target: &crate::sink::SinkTarget,
+            message: &crate::sink::SinkMessage,
+        ) -> crate::Result<()> {
+            tokio::time::sleep(self.delay).await;
+            self.received.lock().unwrap().push(message.clone());
+            Ok(())
+        }
+    }
+
+    struct SabotageStateSink {
+        received: Arc<Mutex<Vec<crate::sink::SinkMessage>>>,
+        state_path: std::path::PathBuf,
+        sabotage: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::sink::Sink for SabotageStateSink {
+        async fn send(
+            &self,
+            _target: &crate::sink::SinkTarget,
+            message: &crate::sink::SinkMessage,
+        ) -> crate::Result<()> {
+            self.received.lock().unwrap().push(message.clone());
+            if self
+                .sabotage
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                std::fs::remove_file(&self.state_path)?;
+                std::fs::create_dir(&self.state_path)?;
+            }
+            Ok(())
+        }
+    }
+
     fn durable_notification_config(base: &str, sink: &str) -> AppConfig {
         let mut config = config(base);
         config.monitors.github_notifications.durable_delivery = true;
@@ -3683,6 +3736,87 @@ mod tests {
                 .unwrap()
                 .contains("retry exhausted")
         );
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn durable_slow_sink_ack_keeps_ownership_without_duplicate_or_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("github-notifications-state.json");
+        let server = server(vec![
+            Reply::ok(json!([])),
+            Reply::ok(json!([thread("slow-new", NEW)])),
+        ])
+        .await;
+        let config = durable_notification_config(&server.base, "localfile");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut sinks: HashMap<String, Box<dyn crate::sink::Sink>> = HashMap::new();
+        sinks.insert(
+            "localfile".into(),
+            Box::new(SlowCaptureSink {
+                received: received.clone(),
+                delay: Duration::from_secs(6),
+            }),
+        );
+        let (tx, task) = spawn_test_dispatcher(config.clone(), sinks);
+        let client = build_github_client(None).unwrap();
+        let mut state = durable_state_for_test(&state_path);
+        poll_once(&config, &client, &tx, &mut state).await.unwrap();
+        poll_once(&config, &client, &tx, &mut state).await.unwrap();
+
+        // A slow acknowledgement must not leave retry state that resends while
+        // the original dispatch is still in flight.
+        if let Some(pending) = state.pending.first_mut() {
+            pending.next_attempt_ms = 0;
+            drain_due_pending(&config, &tx, &mut state).await.unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(30)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(state.pending.is_empty());
+        assert_eq!(received.lock().unwrap().len(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn durable_persist_failure_after_ack_does_not_resend_delivered_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("github-notifications-state.json");
+        let server = server(vec![
+            Reply::ok(json!([])),
+            Reply::ok(json!([thread("persist-fail-new", NEW)])),
+        ])
+        .await;
+        let config = durable_notification_config(&server.base, "localfile");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut sinks: HashMap<String, Box<dyn crate::sink::Sink>> = HashMap::new();
+        sinks.insert(
+            "localfile".into(),
+            Box::new(SabotageStateSink {
+                received: received.clone(),
+                state_path: state_path.clone(),
+                sabotage: std::sync::atomic::AtomicBool::new(true),
+            }),
+        );
+        let (tx, task) = spawn_test_dispatcher(config.clone(), sinks);
+        let client = build_github_client(None).unwrap();
+        let mut state = durable_state_for_test(&state_path);
+        poll_once(&config, &client, &tx, &mut state).await.unwrap();
+        let error = poll_once(&config, &client, &tx, &mut state)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("persist failed"));
+        assert_eq!(state.pending.len(), 1);
+        let recorded_deliveries = state.pending[0].delivered_destinations.len();
+
+        std::fs::remove_dir(&state_path).unwrap();
+        state.pending[0].next_attempt_ms = 0;
+        drain_due_pending(&config, &tx, &mut state).await.unwrap();
+        assert!(state.pending.is_empty());
+        assert_eq!(recorded_deliveries, 1);
+        assert_eq!(received.lock().unwrap().len(), 1);
         task.abort();
     }
 }
