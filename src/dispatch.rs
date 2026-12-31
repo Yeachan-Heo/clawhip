@@ -528,6 +528,24 @@ impl Dispatcher {
             }
         };
 
+        let mut payload = event.payload.clone();
+        let mut sink_telemetry = sink_telemetry_for(event, delivery, None);
+        if let Some(base_key) = payload
+            .get("idempotency_key")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            // Include the route identity as well as the target so same-target
+            // fanout routes keep distinct, restart-stable idempotency keys.
+            let delivery_identity = alert_destination_key(delivery);
+            let refined = telemetry::stable_correlation_id(
+                "github.notification.delivery",
+                &json!({"idempotency_key": base_key, "destination": delivery_identity}),
+            );
+            payload["idempotency_key"] = json!(refined);
+            sink_telemetry.correlation_id = refined;
+        }
+
         finish(
             self.send_sink_message(
                 sink.as_ref(),
@@ -536,8 +554,8 @@ impl Dispatcher {
                     event_kind: event.canonical_kind().to_string(),
                     format: delivery.format.clone(),
                     content,
-                    payload: event.payload.clone(),
-                    telemetry: Some(sink_telemetry_for(event, delivery, None)),
+                    payload,
+                    telemetry: Some(sink_telemetry),
                 },
             )
             .await,
@@ -2577,6 +2595,206 @@ mod tests {
             Some(AlertDeliveryState::Delivered)
         );
         clear_alert_delivery_journal("fanout-retry");
+    }
+
+    #[tokio::test]
+    async fn same_target_fanout_routes_use_distinct_retry_stable_idempotency_keys() {
+        use async_trait::async_trait;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TestJournal {
+            states: Mutex<HashMap<String, AlertDeliveryState>>,
+        }
+
+        impl AlertDeliveryJournal for TestJournal {
+            fn state(&self, destination: &str) -> Option<AlertDeliveryState> {
+                self.states
+                    .lock()
+                    .expect("journal")
+                    .get(destination)
+                    .copied()
+            }
+
+            fn claim(&self, destination: &str) -> bool {
+                let mut states = self.states.lock().expect("journal");
+                match states.get(destination) {
+                    Some(AlertDeliveryState::Claimed | AlertDeliveryState::Delivered) => true,
+                    _ => {
+                        states.insert(destination.to_string(), AlertDeliveryState::Claimed);
+                        true
+                    }
+                }
+            }
+
+            fn record(&self, destination: &str, delivered: bool) -> bool {
+                self.states.lock().expect("journal").insert(
+                    destination.to_string(),
+                    if delivered {
+                        AlertDeliveryState::Delivered
+                    } else {
+                        AlertDeliveryState::Failed
+                    },
+                );
+                true
+            }
+        }
+
+        struct FlakyCaptureSink {
+            received: Arc<Mutex<Vec<(String, String)>>>,
+            fail_second: AtomicBool,
+        }
+
+        #[async_trait]
+        impl Sink for FlakyCaptureSink {
+            async fn send(&self, _target: &SinkTarget, message: &SinkMessage) -> crate::Result<()> {
+                let key = message
+                    .payload
+                    .get("idempotency_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                self.received
+                    .lock()
+                    .expect("received")
+                    .push((message.content.clone(), key));
+                if message.content.contains("<@222>")
+                    && self.fail_second.swap(false, Ordering::SeqCst)
+                {
+                    return Err("deterministic sink failure".into());
+                }
+                Ok(())
+            }
+        }
+
+        let config = AppConfig {
+            providers: ProvidersConfig {
+                http: HttpConfig {
+                    endpoint: Some("https://controller.example/events".into()),
+                    ..HttpConfig::default()
+                },
+                ..ProvidersConfig::default()
+            },
+            routes: vec![
+                RouteRule {
+                    event: "github.notification".into(),
+                    sink: "http".into(),
+                    mention: Some("<@111>".into()),
+                    ..RouteRule::default()
+                },
+                RouteRule {
+                    event: "github.notification".into(),
+                    sink: "http".into(),
+                    mention: Some("<@222>".into()),
+                    ..RouteRule::default()
+                },
+            ],
+            ..AppConfig::default()
+        };
+        let (_tx, rx) = mpsc::channel(1);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut sinks: HashMap<String, Box<dyn Sink>> = HashMap::new();
+        sinks.insert(
+            "http".into(),
+            Box::new(FlakyCaptureSink {
+                received: received.clone(),
+                fail_second: AtomicBool::new(true),
+            }),
+        );
+        let mut dispatcher = Dispatcher::new(
+            rx,
+            Router::new(Arc::new(config)),
+            Box::new(DefaultRenderer),
+            sinks,
+            Duration::from_secs(30),
+            None,
+            new_shared_native_hook_observability(),
+        );
+        let journal = Arc::new(TestJournal {
+            states: Mutex::new(HashMap::new()),
+        });
+        let event = IncomingEvent {
+            kind: "github.notification".into(),
+            channel: None,
+            mention: None,
+            format: None,
+            template: None,
+            payload: json!({
+                "event_id": "same-target-event",
+                "idempotency_key": "ghnotif-base-key",
+                "repo": "owner/repo",
+                "thread_id": "thread-1",
+                "reason": "mention",
+                "subject_type": "Issue",
+                "title": "Demo notification",
+                "url": "https://github.com/owner/repo/issues/1",
+                "updated_at": "2026-10-15T00:00:00Z"
+            }),
+        };
+        let key_for = |entries: &[(String, String)], mention: &str| {
+            entries
+                .iter()
+                .find(|(content, _)| content.contains(mention))
+                .map(|(_, key)| key.clone())
+                .expect("matching route delivery")
+        };
+
+        register_alert_delivery_journal("same-target-event", journal.clone());
+        assert!(
+            !dispatcher
+                .resolve_and_dispatch(event.clone(), now_ms())
+                .await
+        );
+        let first = received.lock().expect("received").clone();
+        assert_eq!(first.len(), 2);
+        let first_key = key_for(&first, "<@111>");
+        let second_key = key_for(&first, "<@222>");
+        assert_ne!(first_key, second_key);
+        assert_eq!(
+            journal
+                .states
+                .lock()
+                .expect("journal")
+                .values()
+                .filter(|state| **state == AlertDeliveryState::Delivered)
+                .count(),
+            1
+        );
+        assert_eq!(
+            journal
+                .states
+                .lock()
+                .expect("journal")
+                .values()
+                .filter(|state| **state == AlertDeliveryState::Failed)
+                .count(),
+            1
+        );
+
+        clear_alert_delivery_journal("same-target-event");
+        register_alert_delivery_journal("same-target-event", journal.clone());
+        assert!(dispatcher.resolve_and_dispatch(event, now_ms()).await);
+        let all = received.lock().expect("received").clone();
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all.iter()
+                .filter(|(content, _)| content.contains("<@111>"))
+                .count(),
+            1
+        );
+        let retried_second_keys: Vec<String> = all
+            .iter()
+            .filter(|(content, _)| content.contains("<@222>"))
+            .map(|(_, key)| key.clone())
+            .collect();
+        assert_eq!(
+            retried_second_keys,
+            vec![second_key.clone(), second_key.clone()]
+        );
+        assert_eq!(
+            all[2].1, second_key,
+            "retry must reuse the route-specific key"
+        );
+        clear_alert_delivery_journal("same-target-event");
     }
 
     #[tokio::test]

@@ -23,6 +23,7 @@ pub mod event_name {
     pub const CIRCUIT_TRANSITION: &str = "circuit_transition";
     pub const DLQ_BURY: &str = "dlq_bury";
     pub const SOURCE_DEGRADED: &str = "source_degraded";
+    pub const SOURCE_RECOVERED: &str = "source_recovered";
     pub const SOURCE_INVENTORY: &str = "source_inventory";
 }
 
@@ -32,6 +33,7 @@ pub mod reason {
     pub const DAEMON_LISTENING: &str = "daemon_listening";
     pub const SOURCE_START: &str = "source_start";
     pub const SOURCE_STOPPED: &str = "source_stopped";
+    pub const SOURCE_RECOVERED: &str = "source_recovered";
     pub const ACCEPT_ENQUEUED: &str = "accept_enqueued";
     pub const DROP_NON_GIT_NATIVE_HOOK: &str = "drop_non_git_native_hook";
     pub const ROUTE_MATCHED: &str = "route_matched";

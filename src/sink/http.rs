@@ -84,6 +84,7 @@ impl Sink for HttpSink {
         validate_http_endpoint(endpoint)?;
 
         let request_id = request_id_for_message(message);
+        let idempotency_key = idempotency_key_for_message(message);
         let body = event_body(message, target, &request_id)?;
         let body_bytes = body.len();
         let signature = hmac_signature(&self.secret, &body);
@@ -97,16 +98,19 @@ impl Sink for HttpSink {
             None,
         );
 
-        let response = match self
-            .client
-            .post(endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header("X-Hub-Signature-256", signature)
-            .header("X-Request-ID", &request_id)
-            .body(body)
-            .send()
-            .await
-        {
+        let response = {
+            let mut request = self
+                .client
+                .post(endpoint)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header("X-Hub-Signature-256", signature)
+                .header("X-Request-ID", &request_id);
+            if let Some(key) = &idempotency_key {
+                request = request.header("Idempotency-Key", key);
+            }
+            request.body(body).send().await
+        };
+        let response = match response {
             Ok(response) => response,
             Err(_) => {
                 emit_http_telemetry(
@@ -184,6 +188,9 @@ fn event_body(message: &SinkMessage, target: &SinkTarget, request_id: &str) -> R
         "redacted": state.redacted,
         "truncated": state.truncated,
     });
+    if let Some(key) = value["payload"].get("idempotency_key").cloned() {
+        value["idempotency_key"] = key;
+    }
 
     let mut body = serde_json::to_vec(&value)?;
     if body.len() > MAX_EVENT_BODY_BYTES {
@@ -354,6 +361,7 @@ fn is_public_text_field(key: &str) -> bool {
             | "first_seen_at"
             | "hook_event_name"
             | "id"
+            | "idempotency_key"
             | "keyword"
             | "line"
             | "last_line"
@@ -941,6 +949,23 @@ fn public_url(value: &str, state: &mut NormalizationState) -> String {
     url.set_query(None);
     url.set_fragment(None);
     truncate_chars(url.as_str(), MAX_PUBLIC_STRING_CHARS)
+}
+
+fn idempotency_key_for_message(message: &SinkMessage) -> Option<String> {
+    let candidate = message
+        .payload
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())?;
+    if candidate.len() <= 128
+        && candidate.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
+        })
+    {
+        return Some(candidate.to_string());
+    }
+    let digest = digest::digest(&digest::SHA256, candidate.as_bytes());
+    Some(format!("clawhip-{}", hex(digest.as_ref())))
 }
 
 fn request_id_for_message(message: &SinkMessage) -> String {
