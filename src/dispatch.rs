@@ -528,6 +528,22 @@ impl Dispatcher {
             }
         };
 
+        let mut payload = event.payload.clone();
+        let mut sink_telemetry = sink_telemetry_for(event, delivery, None);
+        if let Some(base_key) = payload
+            .get("idempotency_key")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let destination = telemetry::safe_target_id(&delivery.target);
+            let refined = telemetry::stable_correlation_id(
+                "github.notification.delivery",
+                &json!({"idempotency_key": base_key, "destination": destination}),
+            );
+            payload["idempotency_key"] = json!(refined);
+            sink_telemetry.correlation_id = refined;
+        }
+
         finish(
             self.send_sink_message(
                 sink.as_ref(),
@@ -536,8 +552,8 @@ impl Dispatcher {
                     event_kind: event.canonical_kind().to_string(),
                     format: delivery.format.clone(),
                     content,
-                    payload: event.payload.clone(),
-                    telemetry: Some(sink_telemetry_for(event, delivery, None)),
+                    payload,
+                    telemetry: Some(sink_telemetry),
                 },
             )
             .await,

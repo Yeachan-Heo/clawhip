@@ -5,12 +5,16 @@
 //! per-thread dedup rather than on GitHub's unread flag.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use reqwest::header::{DATE, IF_MODIFIED_SINCE, LAST_MODIFIED, LINK};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 use tokio::sync::mpsc;
@@ -18,6 +22,10 @@ use tokio::time::sleep;
 
 use crate::Result;
 use crate::config::AppConfig;
+use crate::dispatch::{
+    AlertDeliveryJournal, AlertDeliveryState, cancel_alert_acceptance,
+    clear_alert_delivery_journal, register_alert_acceptance, register_alert_delivery_journal,
+};
 use crate::event::GitHubNotificationEvent;
 use crate::events::IncomingEvent;
 use crate::source::Source;
@@ -32,14 +40,36 @@ const MAX_THREADS: usize = 1000;
 const RECONCILE: time::Duration = time::Duration::minutes(5);
 const HTTP_DATE_FORMAT: &str =
     "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT";
+const DURABLE_STATE_SCHEMA: u32 = 1;
+const MAX_PENDING_NOTIFICATIONS: usize = 256;
+const MAX_DEAD_LETTER_NOTIFICATIONS: usize = 64;
+const MAX_NOTIFICATION_DELIVERY_ATTEMPTS: u32 = 8;
+const MAX_DELIVERY_DESTINATIONS: usize = 64;
+const NOTIFICATION_RETRY_BASE_BACKOFF_MS: u64 = 1_000;
+const NOTIFICATION_RETRY_MAX_BACKOFF_MS: u64 = 60_000;
+const NOTIFICATION_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DELIVERIES_PER_POLL: usize = 64;
+
+pub fn default_github_notifications_state_path(cron_state_path: &Path) -> PathBuf {
+    cron_state_path.with_file_name("github-notifications-state.json")
+}
 
 pub struct GitHubNotificationsSource {
     config: Arc<AppConfig>,
+    state_path: Option<PathBuf>,
 }
 
 impl GitHubNotificationsSource {
     pub fn new(config: Arc<AppConfig>) -> Self {
-        Self { config }
+        Self {
+            config,
+            state_path: None,
+        }
+    }
+
+    pub fn with_state_path(mut self, path: PathBuf) -> Self {
+        self.state_path = Some(path);
+        self
     }
 }
 
@@ -53,7 +83,15 @@ impl Source for GitHubNotificationsSource {
         if !self.config.monitors.github_notifications.enabled {
             return Ok(());
         }
-        let mut state = MonitorState::default();
+        let mut state = MonitorState {
+            state_path: self.state_path.clone(),
+            ..Default::default()
+        };
+        if self.config.monitors.github_notifications.durable_delivery
+            && let Some(path) = state.state_path.clone()
+        {
+            state.load_durable(&path);
+        }
         loop {
             // Retry unavailable credentials rather than silently running unauthenticated.
             let (token, auth) = resolve_monitor_github_token(&self.config).await;
@@ -80,7 +118,7 @@ impl Source for GitHubNotificationsSource {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct MonitorState {
     cutoff: Option<OffsetDateTime>,
     watermark: Option<OffsetDateTime>,
@@ -90,6 +128,144 @@ struct MonitorState {
     order: VecDeque<String>,
     server_interval_secs: u64,
     last_degraded: Option<Instant>,
+    state_path: Option<PathBuf>,
+    pending: Vec<PendingNotificationDelivery>,
+    dead_letter: Vec<DeadLetterNotification>,
+    durable_degraded: Option<String>,
+    last_recovered_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedNotificationState {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    cutoff: Option<String>,
+    #[serde(default)]
+    watermark: Option<String>,
+    #[serde(default)]
+    catch_up: Option<PersistedCatchUp>,
+    #[serde(default)]
+    threads: Vec<PersistedNotificationThread>,
+    #[serde(default)]
+    pending: Vec<PendingNotificationDelivery>,
+    #[serde(default)]
+    dead_letter: Vec<DeadLetterNotification>,
+    #[serde(default)]
+    status: NotificationDurableStatusSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedNotificationThread {
+    id: String,
+    updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedCatchUp {
+    #[serde(default)]
+    since: Option<String>,
+    before: String,
+    covered_max: String,
+    #[serde(default)]
+    tied: bool,
+    #[serde(default = "default_catch_up_page")]
+    page: u64,
+    #[serde(default)]
+    newer_before: Option<String>,
+}
+
+fn default_catch_up_page() -> u64 {
+    1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingNotificationDelivery {
+    event_id: String,
+    idempotency_key: String,
+    thread_id: String,
+    updated_at: String,
+    event: IncomingEvent,
+    #[serde(default)]
+    attempts: u32,
+    #[serde(default)]
+    next_attempt_ms: u64,
+    #[serde(default)]
+    last_error: Option<String>,
+    #[serde(default)]
+    delivered_destinations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DeadLetterNotification {
+    event_id: String,
+    idempotency_key: String,
+    thread_id: String,
+    updated_at: String,
+    attempts: u32,
+    #[serde(default)]
+    error: Option<String>,
+    failed_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct NotificationDurableStatusSnapshot {
+    #[serde(default)]
+    degraded: bool,
+    #[serde(default)]
+    degraded_reason: Option<String>,
+    #[serde(default)]
+    pending: usize,
+    #[serde(default)]
+    exhausted: usize,
+    #[serde(default)]
+    updated_at_ms: u64,
+    #[serde(default)]
+    last_recovered_at_ms: Option<u64>,
+}
+
+struct NotificationDeliveryJournal {
+    states: Arc<Mutex<HashMap<String, AlertDeliveryState>>>,
+}
+
+impl AlertDeliveryJournal for NotificationDeliveryJournal {
+    fn state(&self, destination: &str) -> Option<AlertDeliveryState> {
+        self.states.lock().ok()?.get(destination).copied()
+    }
+
+    fn claim(&self, destination: &str) -> bool {
+        let Ok(mut states) = self.states.lock() else {
+            return false;
+        };
+        match states.get(destination).copied() {
+            Some(AlertDeliveryState::Delivered | AlertDeliveryState::Claimed) => true,
+            _ => {
+                if !states.contains_key(destination) && states.len() >= MAX_DELIVERY_DESTINATIONS {
+                    return false;
+                }
+                states.insert(destination.to_string(), AlertDeliveryState::Claimed);
+                true
+            }
+        }
+    }
+
+    fn record(&self, destination: &str, delivered: bool) -> bool {
+        let Ok(mut states) = self.states.lock() else {
+            return false;
+        };
+        if !states.contains_key(destination) && states.len() >= MAX_DELIVERY_DESTINATIONS {
+            return false;
+        }
+        states.insert(
+            destination.to_string(),
+            if delivered {
+                AlertDeliveryState::Delivered
+            } else {
+                AlertDeliveryState::Failed
+            },
+        );
+        true
+    }
 }
 
 impl MonitorState {
@@ -119,15 +295,330 @@ impl MonitorState {
             return;
         }
         self.last_degraded = Some(Instant::now());
+        emit_source_degraded(error, self.pending.len(), self.dead_letter.len());
+    }
+
+    fn set_durable_degraded(&mut self, reason: String) {
+        let changed = self.durable_degraded.as_deref() != Some(reason.as_str());
+        self.durable_degraded = Some(reason.clone());
+        if changed {
+            self.last_degraded = Some(Instant::now());
+            emit_source_degraded(&reason, self.pending.len(), self.dead_letter.len());
+        }
+    }
+
+    fn recover_durable(&mut self) {
+        if self.durable_degraded.take().is_none() {
+            return;
+        }
+        self.last_recovered_ms = Some(now_unix_ms());
+        self.last_degraded = None;
         let mut record = telemetry::record(
-            telemetry::event_name::SOURCE_DEGRADED,
-            "source_poll_failed",
+            telemetry::event_name::SOURCE_RECOVERED,
+            telemetry::reason::SOURCE_RECOVERED,
             "source:github_notifications",
         );
         record.insert("source".into(), serde_json::json!("github_notifications"));
-        record.insert("error".into(), serde_json::json!(error));
+        record.insert("status".into(), serde_json::json!("recovered"));
+        record.insert("pending".into(), serde_json::json!(self.pending.len()));
+        record.insert(
+            "exhausted".into(),
+            serde_json::json!(self.dead_letter.len()),
+        );
         telemetry::emit(record);
     }
+
+    fn persisted(&self) -> PersistedNotificationState {
+        let threads = self
+            .order
+            .iter()
+            .filter_map(|id| {
+                let updated = self.threads.get(id)?;
+                Some(PersistedNotificationThread {
+                    id: id.clone(),
+                    updated_at: updated.format(&Rfc3339).ok()?,
+                })
+            })
+            .take(MAX_THREADS)
+            .collect();
+        PersistedNotificationState {
+            schema: DURABLE_STATE_SCHEMA,
+            cutoff: self.cutoff.and_then(|value| value.format(&Rfc3339).ok()),
+            watermark: self.watermark.and_then(|value| value.format(&Rfc3339).ok()),
+            catch_up: self.catch_up.as_ref().and_then(|cursor| {
+                Some(PersistedCatchUp {
+                    since: match cursor.since {
+                        Some(value) => Some(value.format(&Rfc3339).ok()?),
+                        None => None,
+                    },
+                    before: cursor.before.format(&Rfc3339).ok()?,
+                    covered_max: cursor.covered_max.format(&Rfc3339).ok()?,
+                    tied: cursor.tied,
+                    page: cursor.page,
+                    newer_before: match cursor.newer_before {
+                        Some(value) => Some(value.format(&Rfc3339).ok()?),
+                        None => None,
+                    },
+                })
+            }),
+            threads,
+            pending: self.pending.clone(),
+            dead_letter: self.dead_letter.clone(),
+            status: NotificationDurableStatusSnapshot {
+                degraded: self.durable_degraded.is_some(),
+                degraded_reason: self.durable_degraded.clone(),
+                pending: self.pending.len(),
+                exhausted: self.dead_letter.len(),
+                updated_at_ms: now_unix_ms(),
+                last_recovered_at_ms: self.last_recovered_ms,
+            },
+        }
+    }
+
+    fn persist_durable(&self) -> Result<()> {
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
+        write_notification_state_atomic(path, &self.persisted())
+    }
+
+    fn load_durable(&mut self, path: &Path) {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.set_durable_degraded(format!(
+                    "GitHub notifications durable state unreadable; starting a fresh baseline: {error}"
+                ));
+                return;
+            }
+        };
+        let persisted = match serde_json::from_slice::<PersistedNotificationState>(&bytes) {
+            Ok(persisted) if persisted.schema == DURABLE_STATE_SCHEMA => persisted,
+            Ok(persisted) => {
+                self.set_durable_degraded(format!(
+                    "GitHub notifications durable state has unsupported schema {}; starting a fresh baseline",
+                    persisted.schema
+                ));
+                return;
+            }
+            Err(error) => {
+                self.set_durable_degraded(format!(
+                    "GitHub notifications durable state invalid; starting a fresh baseline: {error}"
+                ));
+                return;
+            }
+        };
+        self.cutoff = persisted
+            .cutoff
+            .as_deref()
+            .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok());
+        self.watermark = persisted
+            .watermark
+            .as_deref()
+            .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok());
+        self.catch_up = persisted.catch_up.and_then(|cursor| {
+            let before = OffsetDateTime::parse(&cursor.before, &Rfc3339).ok()?;
+            let covered_max = OffsetDateTime::parse(&cursor.covered_max, &Rfc3339).ok()?;
+            let since = match cursor.since {
+                Some(value) => Some(OffsetDateTime::parse(&value, &Rfc3339).ok()?),
+                None => None,
+            };
+            let newer_before = match cursor.newer_before {
+                Some(value) => Some(OffsetDateTime::parse(&value, &Rfc3339).ok()?),
+                None => None,
+            };
+            (cursor.page >= 1).then_some(CatchUp {
+                since,
+                before,
+                covered_max,
+                tied: cursor.tied,
+                page: cursor.page,
+                newer_before,
+            })
+        });
+        // Revalidate the full feed after a restart instead of trusting a
+        // pre-downtime conditional cursor, so updates received while stopped
+        // cannot be hidden by a stale 304.
+        self.last_modified = None;
+        for thread in persisted
+            .threads
+            .into_iter()
+            .rev()
+            .take(MAX_THREADS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            if thread.id.is_empty()
+                || thread.id.len() > 256
+                || thread.id.chars().any(char::is_control)
+            {
+                continue;
+            }
+            if let Ok(updated) = OffsetDateTime::parse(&thread.updated_at, &Rfc3339) {
+                self.remember(&thread.id, updated);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for mut pending in persisted
+            .pending
+            .into_iter()
+            .take(MAX_PENDING_NOTIFICATIONS)
+        {
+            if pending.event_id.is_empty()
+                || pending.event_id.len() > 256
+                || pending.idempotency_key.is_empty()
+                || pending.idempotency_key.len() > 256
+                || pending.thread_id.is_empty()
+                || pending.updated_at.is_empty()
+                || pending.event.kind != "github.notification"
+                || !seen.insert(pending.event_id.clone())
+            {
+                continue;
+            }
+            pending
+                .delivered_destinations
+                .truncate(MAX_DELIVERY_DESTINATIONS);
+            pending.delivered_destinations.sort();
+            pending.delivered_destinations.dedup();
+            self.pending.push(pending);
+        }
+        for dead in persisted
+            .dead_letter
+            .into_iter()
+            .rev()
+            .take(MAX_DEAD_LETTER_NOTIFICATIONS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            self.dead_letter.push(dead);
+        }
+        self.durable_degraded = persisted
+            .status
+            .degraded_reason
+            .filter(|reason| !reason.is_empty());
+        if self.dead_letter.is_empty() {
+            // Earlier exhaustion evidence is gone; keep only an active degradation.
+        } else if self.durable_degraded.is_none() {
+            self.durable_degraded = Some(format!(
+                "GitHub notifications delivery retry exhausted for {} notification(s)",
+                self.dead_letter.len()
+            ));
+        }
+        self.last_recovered_ms = persisted.status.last_recovered_at_ms;
+    }
+}
+
+fn emit_source_degraded(error: &str, pending: usize, exhausted: usize) {
+    let mut record = telemetry::record(
+        telemetry::event_name::SOURCE_DEGRADED,
+        "source_poll_failed",
+        "source:github_notifications",
+    );
+    record.insert("source".into(), serde_json::json!("github_notifications"));
+    record.insert("error".into(), serde_json::json!(error));
+    record.insert("status".into(), serde_json::json!("degraded"));
+    record.insert("pending".into(), serde_json::json!(pending));
+    record.insert("exhausted".into(), serde_json::json!(exhausted));
+    telemetry::emit(record);
+}
+
+fn write_notification_state_atomic(path: &Path, state: &PersistedNotificationState) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::to_vec(state)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp_name = format!(
+        "{}.{}.{nonce}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("github-notifications-state.json"),
+        std::process::id()
+    );
+    let temp_path = match path.parent() {
+        Some(parent) => parent.join(temp_name),
+        None => PathBuf::from(temp_name),
+    };
+    let result = (|| -> Result<()> {
+        let mut file = File::create(&temp_path)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+pub fn github_notifications_durability_status(path: &Path) -> serde_json::Value {
+    match fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<PersistedNotificationState>(&bytes) {
+            Ok(persisted) if persisted.schema == DURABLE_STATE_SCHEMA => {
+                let exhausted = persisted.dead_letter.len();
+                let degraded = persisted.status.degraded || exhausted > 0;
+                let reason = persisted.status.degraded_reason.clone().or_else(|| {
+                    (exhausted > 0).then(|| {
+                        format!(
+                            "GitHub notifications delivery retry exhausted for {exhausted} notification(s)"
+                        )
+                    })
+                });
+                serde_json::json!({
+                    "available": true,
+                    "degraded": degraded,
+                    "degraded_reason": reason,
+                    "pending": persisted.pending.len(),
+                    "exhausted": exhausted,
+                    "updated_at_ms": persisted.status.updated_at_ms,
+                    "last_recovered_at_ms": persisted.status.last_recovered_at_ms,
+                })
+            }
+            Ok(persisted) => serde_json::json!({
+                "available": false,
+                "degraded": true,
+                "degraded_reason": format!("unsupported schema {}", persisted.schema),
+            }),
+            Err(error) => serde_json::json!({
+                "available": false,
+                "degraded": true,
+                "degraded_reason": format!("invalid state: {error}"),
+            }),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({
+            "available": false,
+            "degraded": false,
+            "pending": 0,
+            "exhausted": 0,
+        }),
+        Err(error) => serde_json::json!({
+            "available": false,
+            "degraded": true,
+            "degraded_reason": format!("unreadable state: {error}"),
+        }),
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn notification_retry_backoff_ms(attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(6);
+    NOTIFICATION_RETRY_BASE_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(NOTIFICATION_RETRY_MAX_BACKOFF_MS)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +664,271 @@ struct PollResult {
     catch_up: Option<CatchUp>,
 }
 
+fn durable_destination_hint(config: &AppConfig) -> String {
+    let monitor = &config.monitors.github_notifications;
+    match monitor
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|channel| !channel.is_empty())
+    {
+        Some(channel) => format!("channel:{channel}"),
+        None => "default".to_string(),
+    }
+}
+
+fn notification_idempotency_key(thread_id: &str, updated_at: &str, destination: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(thread_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(updated_at.as_bytes());
+    hasher.update(b"|");
+    hasher.update(destination.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("ghnotif-{hex}")
+}
+
+fn notification_event(
+    config: &AppConfig,
+    thread: &Notification,
+    number: Option<u64>,
+    url: String,
+    durable_key: Option<&str>,
+) -> IncomingEvent {
+    let monitor = &config.monitors.github_notifications;
+    let mut event = IncomingEvent::github_notification(
+        GitHubNotificationEvent {
+            repo: thread.repository.full_name.clone(),
+            thread_id: thread.id.clone(),
+            reason: thread.reason.clone(),
+            subject_type: thread.subject.kind.clone(),
+            title: thread.subject.title.clone(),
+            number,
+            url,
+            updated_at: thread.updated_at.clone(),
+        },
+        monitor.channel.clone(),
+    )
+    .with_mention(monitor.mention.clone())
+    .with_format(monitor.format.clone());
+    if let Some(key) = durable_key
+        && let Some(object) = event.payload.as_object_mut()
+    {
+        object.insert("event_id".into(), serde_json::json!(key));
+        object.insert("idempotency_key".into(), serde_json::json!(key));
+        object.insert("correlation_id".into(), serde_json::json!(key));
+    }
+    event
+}
+
+struct DeliveryAttemptOutcome {
+    accepted: bool,
+    error: Option<String>,
+    states: HashMap<String, AlertDeliveryState>,
+}
+
+async fn attempt_pending_delivery(
+    tx: &mpsc::Sender<IncomingEvent>,
+    pending: &PendingNotificationDelivery,
+) -> DeliveryAttemptOutcome {
+    let mut initial = HashMap::new();
+    for destination in &pending.delivered_destinations {
+        initial.insert(destination.clone(), AlertDeliveryState::Delivered);
+    }
+    let states = Arc::new(Mutex::new(initial));
+    register_alert_delivery_journal(
+        &pending.event_id,
+        Arc::new(NotificationDeliveryJournal {
+            states: states.clone(),
+        }),
+    );
+    let acceptance = register_alert_acceptance(&pending.event_id);
+    let mut accepted = false;
+    let mut error = None;
+    match tokio::time::timeout(NOTIFICATION_ACCEPTANCE_TIMEOUT, tx.reserve()).await {
+        Ok(Ok(permit)) => {
+            permit.send(pending.event.clone());
+            match tokio::time::timeout(NOTIFICATION_ACCEPTANCE_TIMEOUT, acceptance).await {
+                Ok(Ok(true)) => accepted = true,
+                Ok(Ok(false)) => {
+                    error = Some("sink delivery failed or route unresolved".to_string())
+                }
+                Ok(Err(_)) => error = Some("delivery acceptance channel closed".to_string()),
+                Err(_) => error = Some("delivery acknowledgement timed out".to_string()),
+            }
+        }
+        Ok(Err(_)) => error = Some("event queue closed".to_string()),
+        Err(_) => error = Some("event queue reservation timed out".to_string()),
+    }
+    cancel_alert_acceptance(&pending.event_id);
+    clear_alert_delivery_journal(&pending.event_id);
+    let states = states
+        .lock()
+        .map(|states| states.clone())
+        .unwrap_or_default();
+    DeliveryAttemptOutcome {
+        accepted,
+        error,
+        states,
+    }
+}
+
+fn push_dead_letter(
+    state: &mut MonitorState,
+    pending: &PendingNotificationDelivery,
+    error: Option<String>,
+) {
+    if state.dead_letter.len() >= MAX_DEAD_LETTER_NOTIFICATIONS {
+        state.dead_letter.remove(0);
+    }
+    state.dead_letter.push(DeadLetterNotification {
+        event_id: pending.event_id.clone(),
+        idempotency_key: pending.idempotency_key.clone(),
+        thread_id: pending.thread_id.clone(),
+        updated_at: pending.updated_at.clone(),
+        attempts: pending.attempts,
+        error,
+        failed_at_ms: now_unix_ms(),
+    });
+}
+
+async fn drain_due_pending(
+    config: &AppConfig,
+    tx: &mpsc::Sender<IncomingEvent>,
+    state: &mut MonitorState,
+) -> Result<()> {
+    if !config.monitors.github_notifications.durable_delivery {
+        return Ok(());
+    }
+    let mut moved_to_dead_letter = false;
+    while let Some(index) = state
+        .pending
+        .iter()
+        .position(|pending| pending.attempts >= MAX_NOTIFICATION_DELIVERY_ATTEMPTS)
+    {
+        let pending = state.pending.remove(index);
+        let error = pending
+            .last_error
+            .clone()
+            .or_else(|| Some("delivery retry exhausted".to_string()));
+        push_dead_letter(state, &pending, error);
+        moved_to_dead_letter = true;
+    }
+    if moved_to_dead_letter {
+        state.set_durable_degraded(format!(
+            "GitHub notifications delivery retry exhausted for {} notification(s)",
+            state.dead_letter.len()
+        ));
+        state.persist_durable()?;
+    }
+
+    let mut attempted = 0usize;
+    while attempted < MAX_DELIVERIES_PER_POLL {
+        let now = now_unix_ms();
+        let Some(index) = state
+            .pending
+            .iter()
+            .position(|pending| pending.next_attempt_ms <= now)
+        else {
+            break;
+        };
+        let old_attempts = state.pending[index].attempts;
+        let old_next_attempt = state.pending[index].next_attempt_ms;
+        let new_attempts = old_attempts.saturating_add(1);
+        {
+            let pending = &mut state.pending[index];
+            pending.attempts = new_attempts;
+            pending.next_attempt_ms =
+                now.saturating_add(notification_retry_backoff_ms(new_attempts));
+        }
+        if let Err(error) = state.persist_durable() {
+            let pending = &mut state.pending[index];
+            pending.attempts = old_attempts;
+            pending.next_attempt_ms = old_next_attempt;
+            state.set_durable_degraded(format!(
+                "GitHub notifications durable state persist failed: {error}"
+            ));
+            return Err(
+                format!("github_notifications durable state persist failed: {error}").into(),
+            );
+        }
+        attempted += 1;
+        let pending = state.pending[index].clone();
+        let outcome = attempt_pending_delivery(tx, &pending).await;
+        let Some(index) = state
+            .pending
+            .iter()
+            .position(|candidate| candidate.event_id == pending.event_id)
+        else {
+            continue;
+        };
+        if outcome.accepted {
+            let delivered = state.pending.remove(index);
+            if state.pending.is_empty() && state.dead_letter.is_empty() {
+                state.recover_durable();
+            }
+            if let Err(error) = state.persist_durable() {
+                state
+                    .pending
+                    .insert(index.min(state.pending.len()), delivered);
+                state.set_durable_degraded(format!(
+                    "GitHub notifications durable state persist failed: {error}"
+                ));
+                return Err(
+                    format!("github_notifications durable state persist failed: {error}").into(),
+                );
+            }
+        } else {
+            let mut delivered_destinations = pending.delivered_destinations.clone();
+            for (destination, delivery_state) in &outcome.states {
+                if *delivery_state == AlertDeliveryState::Delivered
+                    && !delivered_destinations.contains(destination)
+                {
+                    delivered_destinations.push(destination.clone());
+                }
+            }
+            delivered_destinations.sort();
+            delivered_destinations.dedup();
+            delivered_destinations.truncate(MAX_DELIVERY_DESTINATIONS);
+            let attempts = state.pending[index].attempts;
+            state.pending[index].delivered_destinations = delivered_destinations;
+            let error_message = outcome
+                .error
+                .clone()
+                .or_else(|| Some("sink delivery failed".to_string()));
+            state.pending[index].last_error = error_message.clone();
+            if attempts >= MAX_NOTIFICATION_DELIVERY_ATTEMPTS {
+                let exhausted = state.pending.remove(index);
+                push_dead_letter(state, &exhausted, error_message);
+                state.set_durable_degraded(format!(
+                    "GitHub notifications delivery retry exhausted for {} notification(s)",
+                    state.dead_letter.len()
+                ));
+            } else {
+                let pending_count = state.pending.len();
+                state.set_durable_degraded(format!(
+                    "GitHub notifications pending delivery failed (attempt {attempts}/{MAX_NOTIFICATION_DELIVERY_ATTEMPTS}, {pending_count} pending)"
+                ));
+            }
+            if let Err(error) = state.persist_durable() {
+                state.set_durable_degraded(format!(
+                    "GitHub notifications durable state persist failed: {error}"
+                ));
+                return Err(
+                    format!("github_notifications durable state persist failed: {error}").into(),
+                );
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn poll_once(
     config: &AppConfig,
     client: &GitHubClient,
@@ -182,6 +938,10 @@ async fn poll_once(
     if !config.monitors.github_notifications.enabled {
         return Ok(());
     }
+    let durable = config.monitors.github_notifications.durable_delivery;
+    if durable {
+        drain_due_pending(config, tx, state).await?;
+    }
     let result = match fetch_threads(config, client, state).await {
         Ok(Some(result)) => result,
         Ok(None) => return Ok(()), // 304 is a successful poll, not a degradation.
@@ -190,6 +950,8 @@ async fn poll_once(
             return Err(error);
         }
     };
+    let snapshot = durable.then(|| state.clone());
+    let previous_watermark = state.watermark;
     let cold = state.cutoff.is_none();
     let date = result.date.ok_or_else(|| {
         state.degraded("GitHub notifications response missing a valid Date header");
@@ -197,6 +959,8 @@ async fn poll_once(
     })?;
     let cutoff = state.cutoff.unwrap_or(date);
     let monitor = &config.monitors.github_notifications;
+    let destination_hint = durable.then(|| durable_destination_hint(config));
+    let mut backlog_limited = false;
     for (thread, updated) in result.threads {
         let newer = state
             .threads
@@ -210,35 +974,72 @@ async fn poll_once(
                     .any(|repo| repo.eq_ignore_ascii_case(&thread.repository.full_name)));
         if !cold && newer && updated >= cutoff && allowed {
             let (number, url) = subject_link(&thread, &config.monitors.github_api_base);
-            let event = IncomingEvent::github_notification(
-                GitHubNotificationEvent {
-                    repo: thread.repository.full_name.clone(),
-                    thread_id: thread.id.clone(),
-                    reason: thread.reason.clone(),
-                    subject_type: thread.subject.kind.clone(),
-                    title: thread.subject.title.clone(),
-                    number,
-                    url,
-                    updated_at: thread.updated_at.clone(),
-                },
-                monitor.channel.clone(),
-            )
-            .with_mention(monitor.mention.clone())
-            .with_format(monitor.format.clone());
-            tx.send(event)
-                .await
-                .map_err(|error| format!("github_notifications source channel closed: {error}"))?;
+            if durable {
+                let destination = destination_hint.as_deref().unwrap_or("default");
+                let key = notification_idempotency_key(&thread.id, &thread.updated_at, destination);
+                let already_pending = state
+                    .pending
+                    .iter()
+                    .any(|pending| pending.idempotency_key == key);
+                if !already_pending {
+                    if state.pending.len() >= MAX_PENDING_NOTIFICATIONS {
+                        backlog_limited = true;
+                        continue;
+                    }
+                    let event =
+                        notification_event(config, &thread, number, url, Some(key.as_str()));
+                    state.pending.push(PendingNotificationDelivery {
+                        event_id: key.clone(),
+                        idempotency_key: key,
+                        thread_id: thread.id.clone(),
+                        updated_at: thread.updated_at.clone(),
+                        event,
+                        attempts: 0,
+                        next_attempt_ms: 0,
+                        last_error: None,
+                        delivered_destinations: Vec::new(),
+                    });
+                }
+            } else {
+                let event = notification_event(config, &thread, number, url, None);
+                tx.send(event).await.map_err(|error| {
+                    format!("github_notifications source channel closed: {error}")
+                })?;
+            }
         }
         state.remember(&thread.id, updated);
     }
     state.cutoff = Some(cutoff);
-    state.watermark = result.watermark;
-    state.catch_up = result.catch_up;
-    if state.catch_up.is_some() {
+    if backlog_limited {
+        state.watermark = previous_watermark;
+        state.catch_up = None;
         state.last_modified = None;
-        state.degraded("GitHub notifications pagination cap reached");
+        state.set_durable_degraded(format!(
+            "GitHub notifications pending backlog limit ({MAX_PENDING_NOTIFICATIONS}) reached"
+        ));
     } else {
-        state.last_modified = result.last_modified;
+        state.watermark = result.watermark;
+        state.catch_up = result.catch_up;
+        if state.catch_up.is_some() {
+            state.last_modified = None;
+            state.degraded("GitHub notifications pagination cap reached");
+        } else {
+            state.last_modified = result.last_modified;
+        }
+    }
+    if durable {
+        if let Err(error) = state.persist_durable() {
+            if let Some(snapshot) = snapshot {
+                *state = snapshot;
+            }
+            state.set_durable_degraded(format!(
+                "GitHub notifications durable state persist failed: {error}"
+            ));
+            return Err(
+                format!("github_notifications durable state persist failed: {error}").into(),
+            );
+        }
+        drain_due_pending(config, tx, state).await?;
     }
     Ok(())
 }
@@ -2492,5 +3293,396 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
         assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    struct CaptureSink {
+        received: Arc<Mutex<Vec<crate::sink::SinkMessage>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::sink::Sink for CaptureSink {
+        async fn send(
+            &self,
+            _target: &crate::sink::SinkTarget,
+            message: &crate::sink::SinkMessage,
+        ) -> crate::Result<()> {
+            self.received.lock().unwrap().push(message.clone());
+            Ok(())
+        }
+    }
+
+    fn durable_notification_config(base: &str, sink: &str) -> AppConfig {
+        let mut config = config(base);
+        config.monitors.github_notifications.durable_delivery = true;
+        config.routes = vec![crate::config::RouteRule {
+            event: "github.notification".into(),
+            sink: sink.into(),
+            local_path: (sink == "localfile").then(|| "/tmp/issue-409.jsonl".into()),
+            ..crate::config::RouteRule::default()
+        }];
+        config
+    }
+
+    fn spawn_test_dispatcher(
+        config: AppConfig,
+        sinks: HashMap<String, Box<dyn crate::sink::Sink>>,
+    ) -> (
+        mpsc::Sender<IncomingEvent>,
+        tokio::task::JoinHandle<crate::Result<()>>,
+    ) {
+        spawn_test_dispatcher_with_ledger(config, sinks, None)
+    }
+
+    fn spawn_test_dispatcher_with_ledger(
+        config: AppConfig,
+        sinks: HashMap<String, Box<dyn crate::sink::Sink>>,
+        ledger: Option<crate::ledger::SharedEventLedger>,
+    ) -> (
+        mpsc::Sender<IncomingEvent>,
+        tokio::task::JoinHandle<crate::Result<()>>,
+    ) {
+        let router = crate::router::Router::new(Arc::new(config));
+        let (tx, rx) = mpsc::channel(64);
+        let mut dispatcher = crate::dispatch::Dispatcher::new(
+            rx,
+            router,
+            Box::new(crate::render::DefaultRenderer),
+            sinks,
+            Duration::from_secs(1),
+            None,
+            crate::native_observability::new_shared_native_hook_observability(),
+        );
+        if let Some(ledger) = ledger {
+            dispatcher = dispatcher.with_ledger(ledger);
+        }
+        let task = tokio::spawn(async move { dispatcher.run().await });
+        (tx, task)
+    }
+
+    fn durable_state(path: &std::path::Path) -> MonitorState {
+        let mut state = MonitorState {
+            state_path: Some(path.to_path_buf()),
+            ..Default::default()
+        };
+        state.load_durable(path);
+        state
+    }
+
+    fn durable_state_for_test(path: &std::path::Path) -> MonitorState {
+        MonitorState {
+            state_path: Some(path.to_path_buf()),
+            ..Default::default()
+        }
+    }
+
+    type CapturedHttpRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    struct TestHttpReceiver {
+        base: String,
+        requests: CapturedHttpRequests,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestHttpReceiver {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn test_http_receiver() -> TestHttpReceiver {
+        use std::sync::atomic::AtomicBool;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let fail = Arc::new(AtomicBool::new(true));
+        let fail_flag = fail.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut bytes = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = stream.read(&mut buffer).await else {
+                        break usize::MAX;
+                    };
+                    if n == 0 {
+                        break usize::MAX;
+                    }
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break index + 4;
+                    }
+                };
+                if header_end == usize::MAX {
+                    continue;
+                }
+                let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                    })
+                    .flatten()
+                    .unwrap_or_default();
+                while bytes.len() < header_end + content_length {
+                    let Ok(n) = stream.read(&mut buffer).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+                let body = bytes[header_end..bytes.len().min(header_end + content_length)].to_vec();
+                captured.lock().unwrap().push((headers, body));
+                let status = if fail_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    503
+                } else {
+                    204
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        TestHttpReceiver {
+            base,
+            requests,
+            fail,
+            task,
+        }
+    }
+
+    fn header_value(headers: &str, name: &str) -> Option<String> {
+        headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    }
+
+    #[tokio::test]
+    async fn durable_first_run_silent_restart_catches_up_without_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("github-notifications-state.json");
+        let server = server(vec![
+            Reply::ok(json!([thread("1", OLD)])),
+            Reply::ok(json!([thread("1", OLD), thread("restart-new", NEW)])),
+            Reply::ok(json!([thread("1", OLD), thread("restart-new", NEW)])),
+        ])
+        .await;
+        let config = durable_notification_config(&server.base, "localfile");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut sinks: HashMap<String, Box<dyn crate::sink::Sink>> = HashMap::new();
+        sinks.insert(
+            "localfile".into(),
+            Box::new(CaptureSink {
+                received: received.clone(),
+            }),
+        );
+        let (tx, task) = spawn_test_dispatcher(config.clone(), sinks);
+        let client = build_github_client(None).unwrap();
+        let mut first = durable_state_for_test(&state_path);
+        poll_once(&config, &client, &tx, &mut first).await.unwrap();
+        assert!(received.lock().unwrap().is_empty());
+        assert!(state_path.exists());
+
+        let mut restarted = durable_state(&state_path);
+        poll_once(&config, &client, &tx, &mut restarted)
+            .await
+            .unwrap();
+        let messages = received.lock().unwrap().clone();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].payload["thread_id"], "restart-new");
+        poll_once(&config, &client, &tx, &mut restarted)
+            .await
+            .unwrap();
+        assert_eq!(received.lock().unwrap().len(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn durable_receiver_503_then_recovery_retries_same_idempotency_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("github-notifications-state.json");
+        let receiver = test_http_receiver().await;
+        let server = server(vec![
+            Reply::ok(json!([])),
+            Reply::ok(json!([thread("http-new", NEW)])),
+            Reply::ok(json!([thread("http-new", NEW)])),
+        ])
+        .await;
+        let mut config = durable_notification_config(&server.base, "http");
+        config.providers.http.endpoint = Some(format!("{}/events", receiver.base));
+        let client = build_github_client(None).unwrap();
+        let mut sinks: HashMap<String, Box<dyn crate::sink::Sink>> = HashMap::new();
+        sinks.insert(
+            "http".into(),
+            Box::new(crate::sink::HttpSink::new(b"test-secret").unwrap()),
+        );
+        let (tx, task) = spawn_test_dispatcher(config.clone(), sinks);
+        let mut state = durable_state_for_test(&state_path);
+        poll_once(&config, &client, &tx, &mut state).await.unwrap();
+        poll_once(&config, &client, &tx, &mut state).await.unwrap();
+        assert_eq!(receiver.requests.lock().unwrap().len(), 1);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].attempts, 1);
+        assert!(state.durable_degraded.is_some());
+        assert!(
+            github_notifications_durability_status(&state_path)["degraded"]
+                .as_bool()
+                .unwrap()
+        );
+
+        let mut restarted = durable_state(&state_path);
+        assert_eq!(restarted.pending.len(), 1);
+        restarted.pending[0].next_attempt_ms = 0;
+        receiver
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        poll_once(&config, &client, &tx, &mut restarted)
+            .await
+            .unwrap();
+        let requests = receiver.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        let key_headers: Vec<String> = requests
+            .iter()
+            .map(|(headers, _)| header_value(headers, "Idempotency-Key").unwrap())
+            .collect();
+        let request_ids: Vec<String> = requests
+            .iter()
+            .map(|(headers, _)| header_value(headers, "X-Request-ID").unwrap())
+            .collect();
+        let keys: Vec<String> = requests
+            .iter()
+            .map(|(_, body)| {
+                let json: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(json["payload"]["idempotency_key"], json["idempotency_key"]);
+                json["idempotency_key"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(key_headers[0], key_headers[1]);
+        assert_eq!(request_ids[0], request_ids[1]);
+        assert_eq!(keys[0], key_headers[0]);
+        assert!(restarted.pending.is_empty());
+        assert!(restarted.durable_degraded.is_none());
+        let status = github_notifications_durability_status(&state_path);
+        assert_eq!(status["degraded"], Value::Bool(false));
+        assert!(status["last_recovered_at_ms"].as_u64().is_some());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn durable_overlapping_pages_polls_and_restart_do_not_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("github-notifications-state.json");
+        let mut page_one = Reply::ok(json!([thread("page-new", NEW)]));
+        page_one.headers.push((
+            "Link".into(),
+            "<BASE/notifications?page=2>; rel=\"next\"".into(),
+        ));
+        let page_two = Reply::ok(json!([
+            thread("page-new", NEW),
+            thread("page-second", NEWER)
+        ]));
+        let server = server(vec![
+            Reply::ok(json!([])),
+            page_one,
+            page_two,
+            Reply::ok(json!([
+                thread("page-new", NEW),
+                thread("page-second", NEWER)
+            ])),
+        ])
+        .await;
+        let config = durable_notification_config(&server.base, "localfile");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut sinks: HashMap<String, Box<dyn crate::sink::Sink>> = HashMap::new();
+        sinks.insert(
+            "localfile".into(),
+            Box::new(CaptureSink {
+                received: received.clone(),
+            }),
+        );
+        let (tx, task) = spawn_test_dispatcher(config.clone(), sinks);
+        let client = build_github_client(None).unwrap();
+        let mut state = durable_state_for_test(&state_path);
+        poll_once(&config, &client, &tx, &mut state).await.unwrap();
+        poll_once(&config, &client, &tx, &mut state).await.unwrap();
+        assert_eq!(received.lock().unwrap().len(), 2);
+        let mut restarted = durable_state(&state_path);
+        poll_once(&config, &client, &tx, &mut restarted)
+            .await
+            .unwrap();
+        let messages = received.lock().unwrap().clone();
+        assert_eq!(messages.len(), 2);
+        let mut thread_ids: Vec<String> = messages
+            .iter()
+            .map(|message| message.payload["thread_id"].as_str().unwrap().to_string())
+            .collect();
+        thread_ids.sort();
+        assert_eq!(thread_ids, vec!["page-new", "page-second"]);
+        let mut keys: Vec<String> = messages
+            .iter()
+            .map(|message| {
+                message.payload["idempotency_key"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 2);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn durable_retry_exhaustion_marks_degraded_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("github-notifications-state.json");
+        let receiver = test_http_receiver().await;
+        let server = server(vec![
+            Reply::ok(json!([])),
+            Reply::ok(json!([thread("exhaust-new", NEW)])),
+            Reply::ok(json!([thread("exhaust-new", NEW)])),
+        ])
+        .await;
+        let mut config = durable_notification_config(&server.base, "http");
+        config.providers.http.endpoint = Some(format!("{}/events", receiver.base));
+        let client = build_github_client(None).unwrap();
+        let mut sinks: HashMap<String, Box<dyn crate::sink::Sink>> = HashMap::new();
+        sinks.insert(
+            "http".into(),
+            Box::new(crate::sink::HttpSink::new(b"test-secret").unwrap()),
+        );
+        let (tx, task) = spawn_test_dispatcher(config.clone(), sinks);
+        let mut state = durable_state_for_test(&state_path);
+        poll_once(&config, &client, &tx, &mut state).await.unwrap();
+        poll_once(&config, &client, &tx, &mut state).await.unwrap();
+        assert_eq!(state.pending.len(), 1);
+        state.pending[0].attempts = MAX_NOTIFICATION_DELIVERY_ATTEMPTS - 1;
+        state.pending[0].next_attempt_ms = 0;
+        poll_once(&config, &client, &tx, &mut state).await.unwrap();
+        assert!(state.pending.is_empty());
+        assert_eq!(state.dead_letter.len(), 1);
+        let status = github_notifications_durability_status(&state_path);
+        assert_eq!(status["degraded"], Value::Bool(true));
+        assert_eq!(status["exhausted"], Value::from(1));
+        assert!(
+            status["degraded_reason"]
+                .as_str()
+                .unwrap()
+                .contains("retry exhausted")
+        );
+        task.abort();
     }
 }

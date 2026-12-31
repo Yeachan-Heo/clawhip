@@ -50,11 +50,13 @@ use crate::source::{
     GitHubNotificationsSource, GitHubSource, GitHubStatusSource, GitMonitorLifecycleCounts,
     GitSource, RegisteredTmuxSession, SharedGitMonitorDiagnostics, SharedTmuxRegistry, Source,
     SubscriptionSnapshot, SubscriptionState, SubscriptionWorker, TmuxSource, WorkspaceSource,
-    default_github_ci_baseline_path, default_registry_state_path, inspect_tmux_registry_state,
-    list_active_tmux_registrations, load_tmux_registry_state, new_shared_git_monitor_diagnostics,
-    new_shared_github_monitor_auth_status, reconcile_restored_tmux_registry,
-    register_runtime_tmux_registration, snapshot_git_monitor_diagnostics,
-    snapshot_github_monitor_auth_status, tmux_registry_diagnostics,
+    default_github_ci_baseline_path, default_github_notifications_state_path,
+    default_registry_state_path, github_notifications_durability_status,
+    inspect_tmux_registry_state, list_active_tmux_registrations, load_tmux_registry_state,
+    new_shared_git_monitor_diagnostics, new_shared_github_monitor_auth_status,
+    reconcile_restored_tmux_registry, register_runtime_tmux_registration,
+    snapshot_git_monitor_diagnostics, snapshot_github_monitor_auth_status,
+    tmux_registry_diagnostics,
 };
 use crate::telemetry;
 use crate::update::{self, SharedPendingUpdate};
@@ -286,7 +288,11 @@ pub async fn run(
         tx.clone(),
     );
     spawn_source(GitHubStatusSource::new(config.clone()), tx.clone());
-    spawn_source(GitHubNotificationsSource::new(config.clone()), tx.clone());
+    spawn_source(
+        GitHubNotificationsSource::new(config.clone())
+            .with_state_path(default_github_notifications_state_path(&cron_state_path)),
+        tx.clone(),
+    );
     spawn_source(
         TmuxSource::new(
             config.clone(),
@@ -872,6 +878,14 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
             "github_monitor_auth".to_string(),
             json!(github_monitor_auth),
         );
+        if state.config.monitors.github_notifications.durable_delivery {
+            object.insert(
+                "github_notifications".to_string(),
+                github_notifications_durability_status(&default_github_notifications_state_path(
+                    &state.cron_state_path,
+                )),
+            );
+        }
         if let Some(deployment) = deployment {
             object.insert("deployment".to_string(), deployment);
         }

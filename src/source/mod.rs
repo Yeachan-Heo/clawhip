@@ -19,7 +19,10 @@ pub use github::{
     GitHubSource, default_github_ci_baseline_path, new_shared_github_monitor_auth_status,
     snapshot_github_monitor_auth_status,
 };
-pub use github_notifications::GitHubNotificationsSource;
+pub use github_notifications::{
+    GitHubNotificationsSource, default_github_notifications_state_path,
+    github_notifications_durability_status,
+};
 pub use github_status::GitHubStatusSource;
 pub use subscription::{SubscriptionSnapshot, SubscriptionState, SubscriptionWorker};
 pub use tmux::{
