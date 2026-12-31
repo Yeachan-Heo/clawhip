@@ -1,6 +1,6 @@
 [package]
 name = "clawhip"
-version = "0.6.20"
+version = "0.6.21"
 edition = "2024"
 description = "Event-to-channel notification router for Discord — bypass gateway sessions, just events in, messages out"
 license = "MIT"
@@ -34,6 +34,8 @@ libc = "0.2"
 axum = { version = "0.8", features = ["ws"] }
 serial_test = "3"
 tempfile = "3.15"
+# test-util enables paused/virtual time for deterministic timeout regressions.
+tokio = { version = "1.45", features = ["full", "test-util"] }
 
 # The profile that 'dist' will build with
 [profile.dist]

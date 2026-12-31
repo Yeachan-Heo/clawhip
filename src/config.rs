@@ -833,6 +833,11 @@ pub struct GitHubNotificationsMonitorConfig {
     pub channel_name: Option<String>,
     pub mention: Option<String>,
     pub format: Option<MessageFormat>,
+    /// Opt-in durable delivery: persist the notification watermark/dedup state
+    /// across restarts and retain pending deliveries until the configured sink
+    /// acknowledges them. Defaults to best-effort in-memory behavior.
+    #[serde(default, alias = "durable", skip_serializing_if = "is_false")]
+    pub durable_delivery: bool,
 }
 
 impl Default for GitHubNotificationsMonitorConfig {
@@ -847,6 +852,7 @@ impl Default for GitHubNotificationsMonitorConfig {
             channel_name: None,
             mention: None,
             format: None,
+            durable_delivery: false,
         }
     }
 }
@@ -4328,12 +4334,14 @@ mod tests {
                 .contains("github_notifications")
         );
         let configured = format!(
-            "{old}\n[monitors.github_notifications]\nenabled = true\npoll_interval_secs = 90\nparticipating = true\nreasons = ['author', 'review_requested']\nrepos = ['owner/repo']\nmention = '<@123>'\nformat = 'alert'\n"
+            "{old}\n[monitors.github_notifications]\nenabled = true\npoll_interval_secs = 90\nparticipating = true\ndurable_delivery = true\nreasons = ['author', 'review_requested']\nrepos = ['owner/repo']\nmention = '<@123>'\nformat = 'alert'\n"
         );
         let enabled: AppConfig = toml::from_str(&configured).unwrap();
         enabled.validate().unwrap();
         let notifications = &enabled.monitors.github_notifications;
-        assert!(notifications.enabled && notifications.participating);
+        assert!(
+            notifications.enabled && notifications.participating && notifications.durable_delivery
+        );
         assert_eq!(notifications.poll_interval_secs, 90);
         assert_eq!(notifications.reasons, ["author", "review_requested"]);
         assert_eq!(notifications.repos, ["owner/repo"]);
@@ -4341,6 +4349,12 @@ mod tests {
         assert_eq!(notifications.format, Some(MessageFormat::Alert));
         let roundtrip: AppConfig = toml::from_str(&toml::to_string(&enabled).unwrap()).unwrap();
         assert_eq!(&roundtrip.monitors.github_notifications, notifications);
+        assert!(
+            !AppConfig::default()
+                .monitors
+                .github_notifications
+                .durable_delivery
+        );
     }
 
     #[test]
