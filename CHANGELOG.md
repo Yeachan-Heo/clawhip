@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.6.21 - 2026-12-31
+
+### Highlights
+
+- add opt-in durable delivery for the personal GitHub notifications monitor (`monitors.github_notifications.durable_delivery = true`, alias `durable`)
+- persist the polling watermark, bounded dedup state, pagination catch-up cursor, and bounded pending deliveries in `github-notifications-state.json` across daemon restarts
+- keep the first-ever run silent while restarting after downtime catches up matching updates without replaying previously delivered threads
+- retain pending deliveries until the configured sink acknowledges them, with bounded exponential retry backoff, bounded dead-letter evidence, and a stable destination-scoped idempotency key (`thread_id + updated_at + destination`)
+- surface degraded and recovered delivery status through `source_degraded` / `source_recovered` telemetry, persisted state status, and `/api/status`
+
+### Upgrade notes
+
+- crate version is now `0.6.21`
+- durable GitHub notification delivery is opt-in; set `durable_delivery = true` (or the `durable` alias) under `[monitors.github_notifications]`
+- the existing read-only GitHub polling behavior, filters, and best-effort delivery default remain unchanged; no migration required
+
 ## 0.6.20 - 2026-12-30
 
 ### Highlights
